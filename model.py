@@ -65,8 +65,13 @@ def gradcam_overlay(
     hook = model.cnn.features.register_forward_hook(forward_hook)
     try:
         model.zero_grad(set_to_none=True)
-        with torch.enable_grad():
-            logits = model(tensor)
+        # cuDNN's evaluation-mode LSTM cannot run backward. Use PyTorch's
+        # native LSTM for this explanation pass, keeping the model in eval mode.
+        # Clone inside inference_mode(False) so cached inference tensors also
+        # support gradients, including when model parameters are frozen.
+        with torch.inference_mode(False), torch.enable_grad(), torch.backends.cudnn.flags(enabled=False):
+            cam_input = tensor.detach().clone().requires_grad_(True)
+            logits = model(cam_input)
             logits[0, class_idx].backward()
             if activation is None or activation.grad is None:
                 raise RuntimeError("Could not calculate Grad-CAM gradients")
@@ -75,9 +80,6 @@ def gradcam_overlay(
             features = activation.detach()
             weights = gradients.mean(dim=(2, 3), keepdim=True)
             cam = torch.relu((weights * features).sum(dim=1, keepdim=True))
-            cam = torch.nn.functional.interpolate(
-                cam, size=(224, 224), mode="bilinear", align_corners=False
-            )
             cam = cam[0, 0].cpu().numpy()
             if cam.max() > cam.min():
                 cam = (cam - cam.min()) / (cam.max() - cam.min())
@@ -87,11 +89,30 @@ def gradcam_overlay(
         hook.remove()
         model.zero_grad(set_to_none=True)
 
-    base = np.asarray(image.resize((224, 224)).convert("RGB"), dtype=np.float32)
-    heat = np.stack(
-        [np.ones_like(cam) * 255, cam * 210, np.zeros_like(cam)], axis=-1
+    # Resize the scalar map before colouring it, keeping smooth transitions and
+    # the uploaded image's aspect ratio. Bound output size for large uploads.
+    display = image.convert("RGB")
+    display.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    cam = np.asarray(
+        Image.fromarray(cam).resize(display.size, Image.Resampling.BILINEAR),
+        dtype=np.float32,
     )
-    alpha = (0.58 * cam)[..., None]
+    base = np.asarray(display, dtype=np.float32)
+    if class_idx == 0:  # NORMAL: keep the full activation map in blue shades.
+        heat = np.stack([
+            np.zeros_like(cam),
+            40 + 80 * cam,
+            100 + 155 * cam,
+        ], axis=-1)
+    else:  # PNEUMONIA: retain the existing blue-to-red scale.
+        heat = np.stack([
+            np.clip(1.5 - np.abs(4 * cam - 3), 0, 1),
+            np.clip(1.5 - np.abs(4 * cam - 2), 0, 1),
+            np.clip(1.5 - np.abs(4 * cam - 1), 0, 1),
+        ], axis=-1) * 255
+    # A constant blend shows cool regions too, while retaining X-ray anatomy.
+    # A flat map has no localized evidence; leave that image untinted.
+    alpha = 0.42 if np.ptp(cam) > 0 else 0.0
     overlay = np.uint8(np.clip(base * (1 - alpha) + heat * alpha, 0, 255))
 
     output = io.BytesIO()

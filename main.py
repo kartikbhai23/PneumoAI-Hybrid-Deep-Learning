@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -172,12 +173,13 @@ async def predict(file: UploadFile = File(...)):
         probabilities = torch.softmax(logits, dim=1)[0].cpu().tolist()
 
     predicted = int(np.argmax(probabilities))
+    heatmap = None
+    heatmap_error = None
     try:
         heatmap = gradcam_overlay(model, image, tensor, predicted)
-        heatmap_error = None
-    except Exception:
-        heatmap = None
-        heatmap_error = "Heatmap unavailable for this image."
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Grad-CAM generation failed")
+        heatmap_error = f"Grad-CAM failed ({type(exc).__name__}): {exc}"
 
     return {
         "prediction": CLASSES[predicted],

@@ -1,0 +1,3 @@
+[server]
+# Avoid scanning torch.classes, whose dynamic attributes confuse the watcher.
+fileWatcherType = "none"
